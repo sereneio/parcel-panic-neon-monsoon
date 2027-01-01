@@ -287,16 +287,16 @@ export class ObstacleManager {
     const width = 2.48;
     const height = WORLD_CONFIG.TRAM_ROOF_HEIGHT;
 
-    // Bevelled tram shell
-    const body = new THREE.Mesh(new RoundedBoxGeometry(width, 2.52, length, 3, 0.16), this.tramBodyMat);
-    body.position.y = 1.56;
+    // Bevelled tram shell matched cleanly to TRAM_ROOF_HEIGHT
+    const body = new THREE.Mesh(new RoundedBoxGeometry(width, 2.32, length, 3, 0.16), this.tramBodyMat);
+    body.position.y = 1.46;
     body.castShadow = true;
     body.receiveShadow = true;
     g.add(body);
 
     // Brushed metal skirt stripe
     const stripe = new THREE.Mesh(new RoundedBoxGeometry(width + 0.06, 0.24, length + 0.04, 2, 0.04), this.lightMetalMat);
-    stripe.position.y = 1.06;
+    stripe.position.y = 1.02;
     g.add(stripe);
 
     // Aerodynamic roof deck & AC pods
@@ -307,21 +307,21 @@ export class ObstacleManager {
     g.add(roof);
 
     for (const az of [-2.4, 2.2]) {
-      const acPod = new THREE.Mesh(new RoundedBoxGeometry(1.15, 0.24, 1.5, 2, 0.05), this.darkMetalMat);
-      acPod.position.set(0, height + 0.06, az);
+      const acPod = new THREE.Mesh(new RoundedBoxGeometry(1.15, 0.22, 1.5, 2, 0.05), this.darkMetalMat);
+      acPod.position.set(0, height + 0.04, az);
       g.add(acPod);
     }
 
     // Panoramic glowing windshield + side windows
-    const windshield = new THREE.Mesh(new RoundedBoxGeometry(width - 0.32, 0.88, 0.16, 2, 0.04), this.tramGlassMat);
-    windshield.position.set(0, 2.04, length / 2 - 0.02);
+    const windshield = new THREE.Mesh(new RoundedBoxGeometry(width - 0.32, 0.82, 0.16, 2, 0.04), this.tramGlassMat);
+    windshield.position.set(0, 1.92, length / 2 - 0.02);
     g.add(windshield);
 
-    const sideWinGeo = new RoundedBoxGeometry(0.1, 0.72, 1.65, 1, 0.02);
+    const sideWinGeo = new RoundedBoxGeometry(0.1, 0.68, 1.65, 1, 0.02);
     for (const sx of [-width / 2 - 0.01, width / 2 + 0.01]) {
       for (const sz of [-2.6, 0, 2.6]) {
         const win = new THREE.Mesh(sideWinGeo, this.tramGlassMat);
-        win.position.set(sx, 1.98, sz);
+        win.position.set(sx, 1.88, sz);
         g.add(win);
       }
     }
@@ -333,15 +333,15 @@ export class ObstacleManager {
 
     const lampGeo = new RoundedBoxGeometry(0.42, 0.22, 0.12, 2, 0.04);
     const lLamp = new THREE.Mesh(lampGeo, this.headlampMat);
-    lLamp.position.set(-0.76, 0.82, length / 2 + 0.04);
+    lLamp.position.set(-0.76, 0.8, length / 2 + 0.04);
     g.add(lLamp);
     const rLamp = lLamp.clone();
     rLamp.position.x = 0.76;
     g.add(rLamp);
 
     // Roof LED destination strip
-    const destBar = new THREE.Mesh(new RoundedBoxGeometry(1.4, 0.2, 0.1, 2, 0.02), this.railGlowMat);
-    destBar.position.set(0, 2.64, length / 2 - 0.08);
+    const destBar = new THREE.Mesh(new RoundedBoxGeometry(1.4, 0.18, 0.1, 2, 0.02), this.railGlowMat);
+    destBar.position.set(0, 2.48, length / 2 - 0.08);
     g.add(destBar);
 
     const wheels = new THREE.Mesh(new RoundedBoxGeometry(width - 0.44, 0.42, length - 1.3, 2, 0.06), this.darkMetalMat);
@@ -359,7 +359,7 @@ export class ObstacleManager {
       halfLength: length * 0.5,
       minY: 0,
       maxY: height,
-      moveSpeed: moving ? 10 : 0,
+      moveSpeed: moving ? 4.0 : 0,
     });
   }
 
@@ -640,8 +640,8 @@ export class ObstacleManager {
       lane,
       mesh: g,
       z,
-      halfWidth: 0.85,
-      halfLength: length * 0.5,
+      halfWidth: 0.9,
+      halfLength: length * 0.5 + 0.65,
       minY: railY - 0.5,
       maxY: railY + 0.5,
       moveSpeed: 0,
@@ -888,11 +888,29 @@ export class ObstacleManager {
   update(dt: number, worldSpeed: number, elapsed: number): void {
     for (let i = this.obstacles.length - 1; i >= 0; i--) {
       const obs = this.obstacles[i];
-      obs.z += (worldSpeed + obs.moveSpeed) * dt;
+      let relSpeed = obs.moveSpeed;
+
+      // Prevent a moving tram from clipping through obstacles ahead in the same lane
+      if (obs.kind === 'tram' && relSpeed > 0) {
+        const frontZ = obs.z + obs.halfLength;
+        for (let j = 0; j < this.obstacles.length; j++) {
+          if (i === j) continue;
+          const other = this.obstacles[j];
+          if (other.lane !== obs.lane || other.kind === 'puddle' || other.kind === 'route_gate') continue;
+          const otherBackZ = other.z - other.halfLength;
+          if (otherBackZ >= frontZ - 0.5 && otherBackZ - frontZ < 4.5) {
+            relSpeed = 0;
+            obs.moveSpeed = 0;
+            break;
+          }
+        }
+      }
+
+      obs.z += (worldSpeed + relSpeed) * dt;
       obs.mesh.position.z = obs.z;
 
       if (obs.kind === 'collapsing_sign' && obs.collapsePivot) {
-        if (!obs.triggered && obs.z > -34) obs.triggered = true;
+        if (!obs.triggered && obs.z > -22) obs.triggered = true;
         if (obs.triggered && (obs.collapseProgress ?? 0) < 1) {
           obs.collapseProgress = Math.min(1, (obs.collapseProgress ?? 0) + dt * 2.1);
           const eased = 1 - Math.pow(1 - obs.collapseProgress, 3);
@@ -928,16 +946,24 @@ export class ObstacleManager {
         if (obj.geometry !== this.sharedWallExtrude && obj.geometry !== this.coinGeo) {
           obj.geometry.dispose();
         }
-        if (obs.kind === 'route_gate' || obs.kind === 'collapsing_sign') {
+        if (obs.kind === 'route_gate') {
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
           mats.forEach((m) => {
             if (m !== this.darkMetalMat && m !== this.warnMat && m !== this.lightMetalMat) {
-              if (m instanceof THREE.MeshStandardMaterial && m.map && m.map !== this.lib.hazard.map && m.map !== this.lib.metal.map) {
+              if (m instanceof THREE.MeshStandardMaterial && m.map) {
                 m.map.dispose();
               }
               if (m instanceof THREE.MeshBasicMaterial && m.map) {
                 m.map.dispose();
               }
+              m.dispose();
+            }
+          });
+        } else if (obs.kind === 'collapsing_sign') {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach((m) => {
+            // Dispose only the cloned MeshStandardMaterial wrapper, NEVER shared neon sign textures
+            if (m !== this.darkMetalMat && m !== this.warnMat && m !== this.lightMetalMat) {
               m.dispose();
             }
           });

@@ -60,6 +60,8 @@ export class ParcelPanicGame {
   private rafId: number | null = null;
   private lastTime = 0;
   private elapsed = 0;
+  private physicsAccum = 0;
+  private static readonly FIXED_DT = 1 / 120;
   private hudEmitAccum = 0;
 
   // Run state
@@ -104,6 +106,7 @@ export class ParcelPanicGame {
   private readonly handlePointerDownBound: (e: PointerEvent) => void;
   private readonly handlePointerMoveBound: (e: PointerEvent) => void;
   private readonly handlePointerUpBound: () => void;
+  private readonly handleVisibilityBound: () => void;
 
   constructor(container: HTMLElement, onHud: HudListener) {
     this.container = container;
@@ -152,6 +155,7 @@ export class ParcelPanicGame {
     this.handlePointerDownBound = this.handlePointerDown.bind(this);
     this.handlePointerMoveBound = this.handlePointerMove.bind(this);
     this.handlePointerUpBound = this.handlePointerUp.bind(this);
+    this.handleVisibilityBound = this.handleVisibilityChange.bind(this);
 
     window.addEventListener('resize', this.handleResizeBound);
     window.addEventListener('keydown', this.handleKeyDownBound, { passive: false });
@@ -160,6 +164,7 @@ export class ParcelPanicGame {
     window.addEventListener('pointermove', this.handlePointerMoveBound);
     window.addEventListener('pointerup', this.handlePointerUpBound);
     window.addEventListener('pointercancel', this.handlePointerUpBound);
+    document.addEventListener('visibilitychange', this.handleVisibilityBound);
 
     this.handleResize();
   }
@@ -181,7 +186,6 @@ export class ParcelPanicGame {
     this.scene.add(this.obstacles.group);
     this.scene.add(this.player.group);
 
-    this.setupShadows(this.settings.quality);
     this.track.reset(this.obstacles, 'market');
 
     this.post = new PostProcessingPipeline(
@@ -192,11 +196,18 @@ export class ParcelPanicGame {
       this.settings,
     );
 
-    this.applyQualityPreset(this.settings.quality);
+    // Single shadow + DPR + composer initialization pass
     this.initialized = true;
+    this.applyQualityPreset(this.settings.quality);
     this.emitHud();
     this.lastTime = performance.now();
     this.loop(this.lastTime);
+  }
+
+  private handleVisibilityChange(): void {
+    if (document.hidden && this.mode === 'playing') {
+      this.togglePause();
+    }
   }
 
   private setupShadows(quality: QualityPreset): void {
@@ -235,13 +246,14 @@ export class ParcelPanicGame {
       for (const l of this.csm.lights) {
         l.color.setHex(0xffe1bf);
       }
-      // Patch CSM shader chunks onto scene Standard materials once
+      // Patch CSM shader chunks onto each StandardMaterial only once
       this.scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
           for (const m of mats) {
-            if (m instanceof THREE.MeshStandardMaterial) {
+            if (m instanceof THREE.MeshStandardMaterial && !m.userData.csmPatched) {
               this.csm?.setupMaterial(m);
+              m.userData.csmPatched = true;
             }
           }
         }
@@ -311,6 +323,7 @@ export class ParcelPanicGame {
     this.nearMissSlowMoTimer = 0;
     this.nearMissCooldown = 0;
     this.activeSpecialObstacleId = null;
+    this.physicsAccum = 0;
     this.camShake = 0;
 
     this.player.reset();
@@ -330,6 +343,7 @@ export class ParcelPanicGame {
       this.emitHud();
     } else if (this.mode === 'paused') {
       this.mode = 'playing';
+      this.physicsAccum = 0;
       this.lastTime = performance.now();
       this.emitHud();
     }
@@ -458,20 +472,32 @@ export class ParcelPanicGame {
     let timeScale = 1.0;
     if (this.nearMissSlowMoTimer > 0) {
       this.nearMissSlowMoTimer = Math.max(0, this.nearMissSlowMoTimer - baseDt);
-      timeScale = 0.56;
+      timeScale = 0.58;
     }
-    const dt = baseDt * timeScale;
-    this.elapsed += dt;
+    const scaledDt = baseDt * timeScale;
+    this.elapsed += scaledDt;
 
     if (this.mode === 'playing') {
-      this.stepSimulation(dt, baseDt);
+      this.physicsAccum += scaledDt;
+      const fixedDt = ParcelPanicGame.FIXED_DT;
+      let steps = 0;
+      while (this.physicsAccum >= fixedDt && steps < 6) {
+        this.stepPhysics(fixedDt);
+        this.physicsAccum -= fixedDt;
+        steps += 1;
+        if (this.mode !== 'playing') {
+          this.physicsAccum = 0;
+          break;
+        }
+      }
+      this.updateAtmosphereAndHud(baseDt);
     } else if (this.mode === 'menu') {
-      this.player.update(dt, 18, false);
-      this.track.update(dt, 12, 0, this.obstacles, this.effects);
-      this.obstacles.update(dt, 12, this.elapsed);
-      this.worldEnv.update(dt, this.elapsed, 12, this.track.getRoute());
-      this.effects.update(dt, 12);
-      this.updateCamera(baseDt, 18);
+      this.player.update(scaledDt, 10, false);
+      this.track.update(scaledDt, 7.5, 0, this.obstacles, this.effects);
+      this.obstacles.update(scaledDt, 7.5, this.elapsed);
+      this.worldEnv.update(scaledDt, this.elapsed, 7.5, this.track.getRoute());
+      this.effects.update(scaledDt, 7.5);
+      this.updateCamera(baseDt, 10);
     } else if (this.mode === 'gameover') {
       this.player.update(baseDt, 0, false);
       this.worldEnv.update(baseDt, this.elapsed, 0, this.track.getRoute());
@@ -490,33 +516,24 @@ export class ParcelPanicGame {
     this.post.render(baseDt);
   }
 
-  private stepSimulation(dt: number, realDt: number): void {
+  private stepPhysics(dt: number): void {
     const routeMeta = ROUTE_META[this.track.getRoute()];
 
-    if (this.nearMissCooldown > 0) {
-      this.nearMissCooldown = Math.max(0, this.nearMissCooldown - realDt);
-    }
-    if (this.nearMissBannerTimer > 0) {
-      this.nearMissBannerTimer = Math.max(0, this.nearMissBannerTimer - realDt);
-      if (this.nearMissBannerTimer === 0) this.nearMissBanner = null;
-    }
-
-    const baseTarget = Math.min(
-      WORLD_CONFIG.MAX_SPEED,
-      WORLD_CONFIG.BASE_SPEED + this.distance * 0.012 + this.elapsed * WORLD_CONFIG.SPEED_RAMP_PER_SEC * 0.45,
-    );
+    // Smooth asymptotic speed ramp — starts calm & readable, tops out gracefully at MAX_SPEED
+    const ramp = 1 - Math.exp(-this.distance / WORLD_CONFIG.SPEED_RAMP_DISTANCE);
+    const baseTarget = WORLD_CONFIG.BASE_SPEED + (WORLD_CONFIG.MAX_SPEED - WORLD_CONFIG.BASE_SPEED) * ramp;
     let desiredSpeed = baseTarget * routeMeta.speedMultiplier;
     if (this.puddleSlowTimer > 0) {
       this.puddleSlowTimer = Math.max(0, this.puddleSlowTimer - dt);
-      desiredSpeed *= 0.72;
+      desiredSpeed *= 0.74;
     }
-    if (this.player.action === 'ziplining') desiredSpeed *= 1.18;
+    if (this.player.action === 'ziplining') desiredSpeed *= 1.14;
     if (this.player.action === 'stumbling') desiredSpeed *= 0.78;
-    this.speed = THREE.MathUtils.lerp(this.speed, desiredSpeed, Math.min(1, dt * 3.5));
+    this.speed = THREE.MathUtils.lerp(this.speed, desiredSpeed, Math.min(1, dt * 3.2));
 
     const distDelta = this.speed * dt;
     this.distance += distDelta;
-    this.score += distDelta * 2.2 * (this.player.isSpecialActive() ? 1.5 : 1);
+    this.score += distDelta * 2.4 * (this.player.isSpecialActive() ? 1.5 : 1);
 
     if (this.coinStreakTimer > 0) {
       this.coinStreakTimer = Math.max(0, this.coinStreakTimer - dt);
@@ -539,14 +556,9 @@ export class ParcelPanicGame {
       this.nextRouteDuration = 30 + Math.random() * (WORLD_CONFIG.ROUTE_MAX_DURATION - WORLD_CONFIG.ROUTE_MIN_DURATION);
       this.routeTimer = this.nextRouteDuration;
     }
-    if (this.routePromptTimer > 0) {
-      this.routePromptTimer = Math.max(0, this.routePromptTimer - realDt);
-      if (this.routePromptTimer === 0) this.routePrompt = null;
-    }
 
     this.track.update(dt, this.speed, this.distance, this.obstacles, this.effects);
     this.obstacles.update(dt, this.speed, this.elapsed);
-    this.worldEnv.update(dt, this.elapsed, this.speed, this.track.getRoute());
 
     this.resolveCollisions();
     this.player.update(dt, this.speed, true);
@@ -578,6 +590,25 @@ export class ParcelPanicGame {
       }
     }
 
+    this.effects.update(dt, this.speed);
+  }
+
+  private updateAtmosphereAndHud(realDt: number): void {
+    const routeMeta = ROUTE_META[this.track.getRoute()];
+
+    if (this.nearMissCooldown > 0) {
+      this.nearMissCooldown = Math.max(0, this.nearMissCooldown - realDt);
+    }
+    if (this.nearMissBannerTimer > 0) {
+      this.nearMissBannerTimer = Math.max(0, this.nearMissBannerTimer - realDt);
+      if (this.nearMissBannerTimer === 0) this.nearMissBanner = null;
+    }
+    if (this.routePromptTimer > 0) {
+      this.routePromptTimer = Math.max(0, this.routePromptTimer - realDt);
+      if (this.routePromptTimer === 0) this.routePrompt = null;
+    }
+
+    this.worldEnv.update(realDt, this.elapsed, this.speed, this.track.getRoute());
     this.fog.color.lerp(this.camTargetColor, Math.min(1, realDt * 1.4));
     this.fog.density = THREE.MathUtils.lerp(this.fog.density, routeMeta.fogDensity, Math.min(1, realDt * 1.2));
     if (this.scene.background instanceof THREE.Color) {
@@ -585,7 +616,6 @@ export class ParcelPanicGame {
       this.scene.background.lerp(this.tmpColor, Math.min(1, realDt * 1.4));
     }
 
-    this.effects.update(dt, this.speed);
     this.updateCamera(realDt, this.speed);
 
     this.hudEmitAccum += realDt;
@@ -615,7 +645,7 @@ export class ParcelPanicGame {
         continue;
       }
 
-      // Near-miss slow-motion reward when squeezing closely past solid hazards
+      // Near-miss slow-motion reward when squeezing closely sideways past solid hazards
       const isHazard =
         obs.kind === 'tram' ||
         obs.kind === 'barrier_low' ||
@@ -624,10 +654,11 @@ export class ParcelPanicGame {
         obs.kind === 'collapsing_sign';
       if (isHazard && !obs.hit && !obs.nearMissAwarded && obs.z > 0.3 && obs.z < 2.2) {
         const lateralGap = Math.max(obsMinX - pBox.maxX, pBox.minX - obsMaxX);
-        if (lateralGap > 0 && lateralGap < 1.15 && this.nearMissCooldown <= 0) {
+        const verticalThreat = pBox.minY < obs.maxY && pBox.maxY > obs.minY;
+        if (verticalThreat && lateralGap > 0 && lateralGap < 1.1 && this.nearMissCooldown <= 0) {
           obs.nearMissAwarded = true;
           this.nearMissCooldown = 2.0;
-          this.nearMissSlowMoTimer = 0.24;
+          this.nearMissSlowMoTimer = 0.22;
           this.nearMissBanner = 'NEAR MISS +100';
           this.nearMissBannerTimer = 1.15;
           this.score += 100;
@@ -641,41 +672,42 @@ export class ParcelPanicGame {
       if (!overlapX || !overlapZ) continue;
 
       if (obs.kind === 'grind_rail') {
-        if (this.player.y >= 0.35 || obs.z < -obs.halfLength + 2.2) {
-          if (this.player.action !== 'grinding' && this.player.vy <= 4) {
+        const onRampEntry = obs.z <= -obs.halfLength + 2.8;
+        if (this.player.canLatchSpecial() && (this.player.y >= 0.3 || onRampEntry)) {
+          if (this.player.action !== 'grinding' && this.player.vy <= 6) {
             this.player.enterGrind(WORLD_CONFIG.RAIL_HEIGHT);
             this.audio.playGrindTick();
           }
-          if (this.player.action === 'grinding') {
-            this.activeSpecialObstacleId = obs.id;
-            stillOnSpecial = true;
-          }
+        }
+        if (this.player.action === 'grinding' && this.player.isSpecialActive()) {
+          this.activeSpecialObstacleId = obs.id;
+          stillOnSpecial = true;
         }
         continue;
       }
 
       if (obs.kind === 'wall_panel' && obs.wallSide) {
-        if (this.player.lane === obs.lane && this.player.y >= 0.2) {
+        if (this.player.canLatchSpecial() && this.player.lane === obs.lane && this.player.y >= 0.15) {
           if (this.player.action !== 'wallrunning_left' && this.player.action !== 'wallrunning_right') {
             this.player.enterWallRun(obs.wallSide, WORLD_CONFIG.WALL_RUN_HEIGHT);
           }
-          if (this.player.action === 'wallrunning_left' || this.player.action === 'wallrunning_right') {
-            this.activeSpecialObstacleId = obs.id;
-            stillOnSpecial = true;
-          }
+        }
+        if ((this.player.action === 'wallrunning_left' || this.player.action === 'wallrunning_right') && this.player.isSpecialActive()) {
+          this.activeSpecialObstacleId = obs.id;
+          stillOnSpecial = true;
         }
         continue;
       }
 
       if (obs.kind === 'zipline') {
-        if (this.player.y >= 0.95 && obs.z < obs.halfLength) {
+        if (this.player.canLatchSpecial() && this.player.y >= 0.9 && obs.z < obs.halfLength - 0.5) {
           if (this.player.action !== 'ziplining' && this.player.vy >= -8) {
             this.player.enterZipline(WORLD_CONFIG.ZIPLINE_HEIGHT);
           }
-          if (this.player.action === 'ziplining') {
-            this.activeSpecialObstacleId = obs.id;
-            stillOnSpecial = true;
-          }
+        }
+        if (this.player.action === 'ziplining' && this.player.isSpecialActive()) {
+          this.activeSpecialObstacleId = obs.id;
+          stillOnSpecial = true;
         }
         continue;
       }
@@ -683,10 +715,10 @@ export class ParcelPanicGame {
       if (obs.kind === 'puddle') {
         if (this.player.y <= 0.12 && !obs.hit) {
           obs.hit = true;
-          this.puddleSlowTimer = 0.7;
+          this.puddleSlowTimer = 0.65;
           this.audio.playSplash();
-          this.effects.emitSplash(this.player.x, 0.05, 0, 16);
-          if (this.settings.cameraShake) this.camShake = Math.max(this.camShake, 0.09);
+          this.effects.emitSplash(this.player.x, 0.05, 0, 14);
+          if (this.settings.cameraShake) this.camShake = Math.max(this.camShake, 0.08);
         }
         continue;
       }
@@ -704,7 +736,7 @@ export class ParcelPanicGame {
 
     if (this.player.isSpecialActive() && !stillOnSpecial && this.activeSpecialObstacleId !== null) {
       this.activeSpecialObstacleId = null;
-      this.player.releaseSpecial();
+      this.player.releaseSpecial(false);
     }
     if (!this.player.isSpecialActive()) {
       this.player.setDynamicGround(supportY);
@@ -854,6 +886,7 @@ export class ParcelPanicGame {
     window.removeEventListener('pointermove', this.handlePointerMoveBound);
     window.removeEventListener('pointerup', this.handlePointerUpBound);
     window.removeEventListener('pointercancel', this.handlePointerUpBound);
+    document.removeEventListener('visibilitychange', this.handleVisibilityBound);
 
     if (this.csm) this.csm.dispose();
     if (this.initialized) {

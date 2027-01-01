@@ -127,7 +127,7 @@ export class GameUI {
             <div class="hud-group hud-right">
               <div class="hud-metric right">
                 <span class="hud-label">SPEED</span>
-                <strong class="hud-value accent-teal" id="hud-speed">22 m/s</strong>
+                <strong class="hud-value accent-teal" id="hud-speed">14 m/s</strong>
               </div>
               <button class="btn-icon" id="btn-pause" type="button" aria-label="Pause Game">II</button>
             </div>

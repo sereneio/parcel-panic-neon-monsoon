@@ -51,6 +51,7 @@ export class PlayerController {
   private leanAngle = 0;
   private ziplineHeight: number = WORLD_CONFIG.ZIPLINE_HEIGHT;
   private activeSpecialLock = false;
+  private specialRelatchCooldown = 0;
 
   // Events raised during step for audio/camera/particles
   justLandedIntensity = 0;
@@ -270,11 +271,21 @@ export class PlayerController {
     this.runCycle = 0;
     this.leanAngle = 0;
     this.activeSpecialLock = false;
+    this.specialRelatchCooldown = 0;
     this.action = 'running';
     this.group.position.set(0, 0, 0);
+    this.rig.visible = true;
     this.rig.position.set(0, 0, 0);
     this.rig.rotation.set(0, 0, 0);
     this.rig.scale.set(1, 1, 1);
+    this.leftArm.rotation.set(0, 0, 0);
+    this.rightArm.rotation.set(0, 0, 0);
+    this.leftLeg.rotation.set(0, 0, 0);
+    this.rightLeg.rotation.set(0, 0, 0);
+  }
+
+  canLatchSpecial(): boolean {
+    return this.specialRelatchCooldown <= 0 && this.action !== 'crashed';
   }
 
   moveLane(delta: -1 | 1): void {
@@ -285,8 +296,8 @@ export class PlayerController {
       this.targetX = nextLane * WORLD_CONFIG.LANE_WIDTH;
       this.justSwitchedLane = true;
       if (this.action === 'wallrunning_left' || this.action === 'wallrunning_right') {
-        this.releaseSpecial();
-        this.vy = 8.5;
+        this.releaseSpecial(true);
+        this.vy = 7.8;
         this.action = 'jumping';
       }
     }
@@ -295,14 +306,16 @@ export class PlayerController {
   requestJump(): void {
     if (this.action === 'crashed') return;
     if (this.action === 'ziplining') {
-      this.releaseSpecial();
+      this.releaseSpecial(true);
       this.vy = WORLD_CONFIG.JUMP_VELOCITY * 0.72;
       this.action = 'jumping';
+      this.isGrounded = false;
+      this.coyoteTimer = 0;
       this.justJumped = true;
       return;
     }
     if (this.action === 'wallrunning_left' || this.action === 'wallrunning_right' || this.action === 'grinding') {
-      this.releaseSpecial();
+      this.releaseSpecial(true);
       this.vy = WORLD_CONFIG.JUMP_VELOCITY * 0.96;
       this.action = 'jumping';
       this.isGrounded = false;
@@ -318,9 +331,10 @@ export class PlayerController {
     this.slideHeld = held;
 
     if (this.action === 'ziplining' || this.action === 'wallrunning_left' || this.action === 'wallrunning_right' || this.action === 'grinding') {
-      this.releaseSpecial();
+      this.releaseSpecial(true);
       this.vy = WORLD_CONFIG.FAST_FALL_VELOCITY * 0.65;
       this.action = 'falling';
+      this.slideTimer = WORLD_CONFIG.SLIDE_DURATION;
       return;
     }
 
@@ -372,7 +386,10 @@ export class PlayerController {
     this.action = 'ziplining';
   }
 
-  releaseSpecial(): void {
+  releaseSpecial(applyCooldown: boolean = false): void {
+    if (applyCooldown) {
+      this.specialRelatchCooldown = WORLD_CONFIG.SPECIAL_RELATCH_COOLDOWN;
+    }
     if (!this.activeSpecialLock) return;
     this.activeSpecialLock = false;
     this.groundY = 0;
@@ -392,6 +409,7 @@ export class PlayerController {
     this.invulnTimer = 1.25;
     this.action = 'stumbling';
     this.activeSpecialLock = false;
+    this.specialRelatchCooldown = WORLD_CONFIG.SPECIAL_RELATCH_COOLDOWN;
     this.groundY = 0;
     return true;
   }
@@ -399,7 +417,10 @@ export class PlayerController {
   triggerCrash(): void {
     this.action = 'crashed';
     this.activeSpecialLock = false;
+    this.invulnTimer = 0;
     this.vy = 0;
+    this.rig.visible = true;
+    this.rig.position.x = 0;
   }
 
   isInvulnerable(): boolean {
@@ -438,16 +459,20 @@ export class PlayerController {
     if (this.invulnTimer > 0) {
       this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     }
+    if (this.specialRelatchCooldown > 0) {
+      this.specialRelatchCooldown = Math.max(0, this.specialRelatchCooldown - dt);
+    }
 
     if (!isPlaying && this.action !== 'crashed') {
-      this.runCycle += dt * 7.5;
+      this.runCycle += dt * 5.8;
       this.x = THREE.MathUtils.lerp(this.x, 0, Math.min(1, dt * 6));
       this.group.position.set(this.x, 0, 0);
-      this.animatePose(dt, 14);
+      this.animatePose(dt, 10);
       return;
     }
 
     if (this.action === 'crashed') {
+      this.rig.visible = true;
       this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, -1.25, Math.min(1, dt * 9));
       this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, 0.28, Math.min(1, dt * 9));
       this.shadowBlob.scale.setScalar(1.3);
@@ -494,10 +519,13 @@ export class PlayerController {
     } else {
       if (!this.isGrounded || this.y > this.groundY) {
         this.isGrounded = false;
-        this.vy -= WORLD_CONFIG.GRAVITY * dt;
-        this.y += this.vy * dt;
+        // Velocity-Verlet midpoint integration with snappy descent gravity
+        const g = this.vy < 0 ? WORLD_CONFIG.GRAVITY * WORLD_CONFIG.FALL_GRAVITY_MULT : WORLD_CONFIG.GRAVITY;
+        const prevVy = this.vy;
+        this.vy -= g * dt;
+        this.y += 0.5 * (prevVy + this.vy) * dt;
         if (this.y <= this.groundY) {
-          const impact = Math.abs(this.vy) / 22;
+          const impact = Math.abs(this.vy) / 18;
           this.y = this.groundY;
           this.vy = 0;
           this.isGrounded = true;
@@ -525,7 +553,7 @@ export class PlayerController {
       this.slideTimer = Math.max(0, this.slideTimer - dt);
     }
 
-    this.runCycle += dt * (speed * 0.44);
+    this.runCycle += dt * (speed * 0.62);
     this.group.position.set(this.x, this.y, 0);
     this.shadowBlob.position.y = Math.max(0.03, -this.y + 0.03);
     const heightRatio = Math.max(0.32, 1 - Math.max(0, this.y) * 0.14);
@@ -536,11 +564,30 @@ export class PlayerController {
 
   private animatePose(dt: number, speed: number): void {
     const smooth = Math.min(1, dt * 16);
-    const targetLean = THREE.MathUtils.clamp(-this.laneVel * 0.032, -0.34, 0.34);
+    const targetLean = THREE.MathUtils.clamp(-this.laneVel * 0.028, -0.3, 0.3);
     this.leanAngle = THREE.MathUtils.lerp(this.leanAngle, targetLean, smooth);
 
     const blinkHide = this.invulnTimer > 0 && Math.floor(this.invulnTimer * 18) % 2 === 0;
     this.rig.visible = !blinkHide;
+
+    if (this.action === 'wallrunning_left' || this.action === 'wallrunning_right') {
+      const sideSign = this.action === 'wallrunning_left' ? -1 : 1;
+      const tilt = sideSign * 0.48;
+      // Visually tuck closer to the glowing grip panel along the outer edge of the lane
+      this.rig.position.x = THREE.MathUtils.lerp(this.rig.position.x, sideSign * 0.85, smooth);
+      this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, 0.07 * Math.sin(this.runCycle * 1.3), smooth);
+      this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, -0.2, smooth);
+      this.rig.rotation.z = THREE.MathUtils.lerp(this.rig.rotation.z, tilt, smooth);
+      this.leftLeg.rotation.x = Math.sin(this.runCycle * 1.2) * 0.9;
+      this.rightLeg.rotation.x = -Math.sin(this.runCycle * 1.2) * 0.9;
+      this.leftArm.rotation.x = -Math.sin(this.runCycle * 1.2) * 0.65;
+      this.rightArm.rotation.x = Math.sin(this.runCycle * 1.2) * 0.65;
+      this.leftArm.rotation.z = THREE.MathUtils.lerp(this.leftArm.rotation.z, 0, smooth);
+      this.rightArm.rotation.z = THREE.MathUtils.lerp(this.rightArm.rotation.z, 0, smooth);
+      return;
+    }
+
+    this.rig.position.x = THREE.MathUtils.lerp(this.rig.position.x, 0, smooth);
 
     if (this.action === 'sliding') {
       this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, -0.45, smooth);
@@ -550,27 +597,19 @@ export class PlayerController {
       this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, -0.45, smooth);
       this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, -0.6, smooth);
       this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, 0.5, smooth);
-      return;
-    }
-
-    if (this.action === 'wallrunning_left' || this.action === 'wallrunning_right') {
-      const tilt = this.action === 'wallrunning_left' ? -0.52 : 0.52;
-      this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, 0.08 * Math.sin(this.runCycle * 1.4), smooth);
-      this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, -0.22, smooth);
-      this.rig.rotation.z = THREE.MathUtils.lerp(this.rig.rotation.z, tilt, smooth);
-      this.leftLeg.rotation.x = Math.sin(this.runCycle * 1.25) * 0.95;
-      this.rightLeg.rotation.x = -Math.sin(this.runCycle * 1.25) * 0.95;
-      this.leftArm.rotation.x = -Math.sin(this.runCycle * 1.25) * 0.7;
-      this.rightArm.rotation.x = Math.sin(this.runCycle * 1.25) * 0.7;
+      this.leftArm.rotation.z = THREE.MathUtils.lerp(this.leftArm.rotation.z, 0, smooth);
+      this.rightArm.rotation.z = THREE.MathUtils.lerp(this.rightArm.rotation.z, 0, smooth);
       return;
     }
 
     if (this.action === 'ziplining') {
       this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, 0, smooth);
-      this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, 0.16 + Math.sin(this.runCycle * 0.35) * 0.04, smooth);
+      this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, 0.14 + Math.sin(this.runCycle * 0.35) * 0.04, smooth);
       this.rig.rotation.z = THREE.MathUtils.lerp(this.rig.rotation.z, Math.sin(this.runCycle * 0.5) * 0.07, smooth);
       this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, -2.75, smooth);
       this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, -2.75, smooth);
+      this.leftArm.rotation.z = THREE.MathUtils.lerp(this.leftArm.rotation.z, 0, smooth);
+      this.rightArm.rotation.z = THREE.MathUtils.lerp(this.rightArm.rotation.z, 0, smooth);
       this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, 0.35, smooth);
       this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, 0.22, smooth);
       return;
@@ -590,32 +629,32 @@ export class PlayerController {
     }
 
     if (this.action === 'jumping' || this.action === 'falling') {
-      const pitch = this.action === 'jumping' ? -0.18 : 0.14;
+      const pitch = this.action === 'jumping' ? -0.16 : 0.14;
       this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, 0, smooth);
       this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, pitch, smooth);
       this.rig.rotation.z = THREE.MathUtils.lerp(this.rig.rotation.z, this.leanAngle, smooth);
-      this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, -0.6, smooth);
-      this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, 0.52, smooth);
-      this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, -0.85, smooth);
-      this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, 0.5, smooth);
+      this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, -0.58, smooth);
+      this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, 0.48, smooth);
+      this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, -0.8, smooth);
+      this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, 0.48, smooth);
       this.leftArm.rotation.z = THREE.MathUtils.lerp(this.leftArm.rotation.z, 0, smooth);
       this.rightArm.rotation.z = THREE.MathUtils.lerp(this.rightArm.rotation.z, 0, smooth);
       return;
     }
 
     const stride = Math.sin(this.runCycle);
-    const bounce = Math.abs(Math.cos(this.runCycle)) * 0.1;
-    const speedLean = THREE.MathUtils.clamp(-0.14 - (speed - 22) * 0.005, -0.32, -0.12);
+    const bounce = Math.abs(Math.cos(this.runCycle)) * 0.085;
+    const speedLean = THREE.MathUtils.clamp(-0.12 - (speed - WORLD_CONFIG.BASE_SPEED) * 0.008, -0.28, -0.1);
     this.rig.position.y = THREE.MathUtils.lerp(this.rig.position.y, bounce, smooth);
     this.rig.rotation.x = THREE.MathUtils.lerp(this.rig.rotation.x, speedLean, smooth);
     this.rig.rotation.z = THREE.MathUtils.lerp(this.rig.rotation.z, this.leanAngle, smooth);
-    this.leftLeg.rotation.x = stride * 0.92;
-    this.rightLeg.rotation.x = -stride * 0.92;
-    this.leftArm.rotation.x = -stride * 0.78;
-    this.rightArm.rotation.x = stride * 0.78;
+    this.leftLeg.rotation.x = stride * 0.88;
+    this.rightLeg.rotation.x = -stride * 0.88;
+    this.leftArm.rotation.x = -stride * 0.72;
+    this.rightArm.rotation.x = stride * 0.72;
     this.leftArm.rotation.z = THREE.MathUtils.lerp(this.leftArm.rotation.z, 0.12, smooth);
     this.rightArm.rotation.z = THREE.MathUtils.lerp(this.rightArm.rotation.z, -0.12, smooth);
-    this.parcel.rotation.z = Math.sin(this.runCycle) * 0.05;
+    this.parcel.rotation.z = Math.sin(this.runCycle) * 0.04;
   }
 
   getLeanAngle(): number {
